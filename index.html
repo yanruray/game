@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>街頭投籃：傳說神作版</title>
+    <style>
+        body {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            background-color: #111;
+            color: white;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            margin: 0;
+            padding: 20px;
+        }
+        h1 {
+            color: #f1c40f;
+            margin-bottom: 5px;
+            text-shadow: 0 0 10px rgba(241, 196, 15, 0.5);
+        }
+        p {
+            color: #ecf0f1;
+            margin-bottom: 20px;
+        }
+        canvas {
+            border: 4px solid #f1c40f;
+            border-radius: 10px;
+            box-shadow: 0 8px 40px rgba(0,0,0,0.8);
+            cursor: crosshair;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>🏀 街頭投籃：傳說神作版</h1>
+    <p>玩法：向左下拖曳瞄準。<b>新增 Combo 加成、隨機道具、外觀解鎖與壓哨球！</b></p>
+    
+    <canvas id="gameCanvas" width="800" height="500"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        // --- 內建音效系統 ---
+        let audioCtx;
+        function initAudio() {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        }
+
+        function playSound(type) {
+            if (!audioCtx) return;
+            const t = audioCtx.currentTime;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            if (type === 'swish') {
+                const bufferSize = audioCtx.sampleRate * 0.3;
+                const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+                const data = buffer.getChannelData(0);
+                for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+                const noise = audioCtx.createBufferSource();
+                noise.buffer = buffer;
+                const bandpass = audioCtx.createBiquadFilter();
+                bandpass.type = 'bandpass';
+                bandpass.frequency.value = 1200;
+                const noiseGain = audioCtx.createGain();
+                noiseGain.gain.setValueAtTime(1.5, t);
+                noiseGain.gain.exponentialRampToValueAtTime(0.01, t + 0.25);
+                noise.connect(bandpass);
+                bandpass.connect(noiseGain);
+                noiseGain.connect(audioCtx.destination);
+                noise.start();
+                return;
+            } else if (type === 'buzzer') {
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(150, t);
+                gain.gain.setValueAtTime(0.5, t);
+                gain.gain.linearRampToValueAtTime(0, t + 1.5);
+                osc.start(t);
+                osc.stop(t + 1.5);
+            } else if (type === 'powerup') {
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(400, t);
+                osc.frequency.linearRampToValueAtTime(800, t + 0.2);
+                gain.gain.setValueAtTime(0.3, t);
+                gain.gain.linearRampToValueAtTime(0, t + 0.2);
+                osc.start(t);
+                osc.stop(t + 0.2);
+            } else if (type === 'block') {
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(100, t);
+                osc.frequency.exponentialRampToValueAtTime(10, t + 0.2);
+                gain.gain.setValueAtTime(0.5, t);
+                gain.gain.linearRampToValueAtTime(0, t + 0.2);
+                osc.start(t);
+                osc.stop(t + 0.2);
+            }
+        }
+
+        // --- 遊戲核心變數 ---
+        let score = 0;
+        let highScore = localStorage.getItem('bball_legend_highscore') || 0; 
+        let timeLeft = 60;
+        let gameOver = false;
+        let lastTime = performance.now();
+        let resetTimer = null;
+        let wind = 0; 
+        let hitObstacle = false; 
+        
+        // 進階機制變數
+        let comboCount = 0;
+        let isBuzzerBeater = false;
+        let shakeTime = 0;
+        let freezeTimer = 0;
+        let magnetTimer = 0;
+        let powerups = [];
+        let powerupTimer = 0;
+
+        let particles = [];
+        let floatTexts = [];
+        let trail = []; 
+        let isDragging = false;
+        let dragStartX, dragStartY, currentMouseX, currentMouseY;
+
+        let netOffset = 0, netVelocity = 0;
+        const netSpring = 0.1, netDamping = 0.85;
+
+        const gravity = 0.8, friction = 0.95, bounce = -0.5, powerMultiplier = 0.35; 
+
+        const ball = {
+            startX: 120, startY: 400, x: 120, y: 400, radius: 18,
+            vx: 0, vy: 0, isShooting: false, hasScored: false, isResetting: false
+        };
+        const hoop = {
+            boardX: 710, boardY: 60, boardWidth: 10, boardHeight: 220,
+            rimWidth: 90, rimHeight: 5, dirX: -1, dirY: 1   
+        };
+        const defender = {
+            x: 430, y: 150, width: 15, height: 120, dirY: 1
+        };
+
+        function getRimX() { return hoop.boardX - hoop.rimWidth; }
+        function getRimY() { return hoop.boardY + 140; }
+
+        function randomizeWind() { wind = (Math.random() - 0.5) * 0.15; }
+        randomizeWind();
+
+        function createConfetti(x, y) {
+            const colors = ['#f1c40f', '#e74c3c', '#3498db', '#2ecc71', '#9b59b6'];
+            for(let i=0; i<40; i++) {
+                particles.push({
+                    x: x, y: y, vx: (Math.random() - 0.5) * 12, vy: (Math.random() - 1) * 12,
+                    color: colors[Math.floor(Math.random() * colors.length)], life: 1.0, size: Math.random() * 6 + 4
+                });
+            }
+        }
+
+        function spawnPowerup() {
+            const types = ['time', 'freeze', 'magnet'];
+            const colors = {'time': '#2ecc71', 'freeze': '#00d2d3', 'magnet': '#ff9ff3'};
+            const type = types[Math.floor(Math.random() * types.length)];
+            powerups.push({
+                x: canvas.width + 20, y: Math.random() * 200 + 100,
+                vx: -2 - Math.random() * 2, type: type, color: colors[type], radius: 15
+            });
+        }
+
+        function resetGame() {
+            score = 0; timeLeft = 60; gameOver = false; isBuzzerBeater = false;
+            comboCount = 0; freezeTimer = 0; magnetTimer = 0; powerups = [];
+            particles = []; floatTexts = []; trail = [];
+            resetBall();
+        }
+
+        canvas.addEventListener('mousedown', (e) => {
+            initAudio(); 
+            if (gameOver) { resetGame(); return; }
+            if (ball.isShooting) return;
+            const rect = canvas.getBoundingClientRect();
+            const mouseX = e.clientX - rect.left, mouseY = e.clientY - rect.top;
+            if (Math.hypot(mouseX - ball.x, mouseY - ball.y) <= ball.radius + 20) {
+                isDragging = true; dragStartX = mouseX; dragStartY = mouseY;
+                currentMouseX = mouseX; currentMouseY = mouseY;
+            }
+        });
+
+        canvas.addEventListener('mousemove', (e) => {
+            if (isDragging) {
+                const rect = canvas.getBoundingClientRect();
+                currentMouseX = e.clientX - rect.left; currentMouseY = e.clientY - rect.top;
+            }
+        });
+
+        canvas.addEventListener('mouseup', (e) => {
+            if (isDragging && !gameOver) {
+                isDragging = false; ball.isShooting = true;
+                ball.vx = (dragStartX - currentMouseX) * powerMultiplier;
+                ball.vy = (dragStartY - currentMouseY) * powerMultiplier;
+                ball.isResetting = false; 
+            }
+        });
+
+        function resetBall() {
+            // 隨機出生點 (X: 50~250, Y: 300~450)
+            ball.startX = 50 + Math.random() * 200;
+            ball.startY = 300 + Math.random() * 150;
+            ball.x = ball.startX; ball.y = ball.startY;
+            ball.vx = 0; ball.vy = 0;
+            ball.isShooting = false; ball.hasScored = false; ball.isResetting = false;
+            hitObstacle = false; trail = []; 
+            randomizeWind(); 
+        }
+
+        function update() {
+            let now = performance.now(), dt = (now - lastTime) / 1000;
+            lastTime = now;
+
+            if (shakeTime > 0) shakeTime -= dt;
+            if (freezeTimer > 0) freezeTimer -= dt;
+            if (magnetTimer > 0) magnetTimer -= dt;
+
+            // 道具生成
+            if (!gameOver) {
+                powerupTimer += dt;
+                if (powerupTimer > 6) { spawnPowerup(); powerupTimer = 0; }
+            }
+
+            // 壓哨球與時間邏輯
+            if (!gameOver) {
+                if (timeLeft > 0) {
+                    timeLeft -= dt;
+                    if (timeLeft <= 0) {
+                        timeLeft = 0;
+                        if (ball.isShooting && !ball.isResetting && !ball.hasScored) {
+                            isBuzzerBeater = true;
+                            playSound('buzzer');
+                            floatTexts.push({x: canvas.width/2, y: 250, text: "BUZZER BEATER!", color: '#e74c3c', alpha: 1.5, vy: -0.5});
+                        } else {
+                            gameOver = true;
+                        }
+                    }
+                } else if (isBuzzerBeater) {
+                    if (!ball.isShooting || ball.isResetting) {
+                        isBuzzerBeater = false;
+                        gameOver = true;
+                    }
+                }
+            }
+
+            netVelocity -= netOffset * netSpring;
+            netVelocity *= netDamping;
+            netOffset += netVelocity;
+
+            // 更新漂浮文字與紙花
+            for(let i=floatTexts.length-1; i>=0; i--) {
+                floatTexts[i].y += floatTexts[i].vy; floatTexts[i].alpha -= 0.02;
+                if(floatTexts[i].alpha <= 0) floatTexts.splice(i, 1);
+            }
+            for(let i=particles.length-1; i>=0; i--) {
+                particles[i].x += particles[i].vx; particles[i].y += particles[i].vy;
+                particles[i].vy += gravity * 0.5; particles[i].life -= 0.015;
+                if(particles[i].life <= 0) particles.splice(i, 1);
+            }
+
+            // 更新道具與碰撞
+            for(let i=powerups.length-1; i>=0; i--) {
+                let p = powerups[i];
+                p.x += p.vx;
+                if (ball.isShooting && Math.hypot(ball.x - p.x, ball.y - p.y) < ball.radius + p.radius) {
+                    playSound('powerup');
+                    if (p.type === 'time') { timeLeft += 5; floatTexts.push({x: p.x, y: p.y, text: "+5s!", color: p.color, alpha: 1, vy: -2}); }
+                    if (p.type === 'freeze') { freezeTimer = 4; floatTexts.push({x: p.x, y: p.y, text: "FREEZE!", color: p.color, alpha: 1, vy: -2}); }
+                    if (p.type === 'magnet') { magnetTimer = 5; floatTexts.push({x: p.x, y: p.y, text: "MAGNET!", color: p.color, alpha: 1, vy: -2}); }
+                    powerups.splice(i, 1); continue;
+                }
+                if (p.x < -30) powerups.splice(i, 1);
+            }
+
+            let currentRimX = getRimX();
+            let currentRimY = getRimY();
+
+            // 冰凍狀態不移動
+            if (freezeTimer <= 0) {
+                if (score >= 3) {
+                    let defSpeed = 4 + (score - 3) * 0.4;
+                    if (defSpeed > 12) defSpeed = 12;
+                    defender.y += defender.dirY * defSpeed;
+                    if (defender.y < 50) { defender.y = 50; defender.dirY *= -1; }
+                    else if (defender.y > 350) { defender.y = 350; defender.dirY *= -1; }
+                }
+
+                if (score >= 5) {
+                    let speed = 2.5 + (score - 5) * 0.5;
+                    if (speed > 9) speed = 9; 
+                    hoop.boardX += hoop.dirX * speed; hoop.boardY += hoop.dirY * speed;
+                    if (hoop.boardX <= 550) { hoop.boardX = 550; hoop.dirX *= -1; } 
+                    else if (hoop.boardX >= 710) { hoop.boardX = 710; hoop.dirX *= -1; }
+                    if (hoop.boardY <= 20) { hoop.boardY = 20; hoop.dirY *= -1; } 
+                    else if (hoop.boardY >= 180) { hoop.boardY = 180; hoop.dirY *= -1; }
+                }
+            }
+
+            if (ball.isShooting) {
+                if (score >= 5) {
+                    trail.push({x: ball.x, y: ball.y});
+                    if (trail.length > 12) trail.shift();
+                }
+
+                ball.vx += wind;
+                
+                // 磁鐵道具吸力
+                if (magnetTimer > 0 && Math.hypot((currentRimX + hoop.rimWidth/2) - ball.x, currentRimY - ball.y) < 200) {
+                    ball.vx += ((currentRimX + hoop.rimWidth/2) - ball.x) * 0.03;
+                    ball.vy += (currentRimY - ball.y) * 0.03;
+                }
+
+                ball.vy += gravity; ball.x += ball.vx; ball.y += ball.vy;
+
+                // 落地判定 (Combo 失敗條件)
+                if (ball.y + ball.radius >= canvas.height) {
+                    ball.y = canvas.height - ball.radius;
+                    ball.vy *= bounce; ball.vx *= friction;
+                    if (!ball.hasScored) {
+                        comboCount = 0; // Miss 斷 Combo
+                    }
+                    if (!ball.isResetting) {
+                        ball.isResetting = true;
+                        clearTimeout(resetTimer);
+                        resetTimer = setTimeout(resetBall, 800);
+                    }
+                }
+                
+                if (ball.x + ball.radius > canvas.width || ball.x - ball.radius < 0) {
+                    ball.vx *= bounce; if(ball.x - ball.radius < 0) ball.x = ball.radius;
+                }
+
+                // 籃板碰撞
+                if (ball.x + ball.radius > hoop.boardX && ball.x - ball.radius < hoop.boardX + hoop.boardWidth && ball.y > hoop.boardY && ball.y < hoop.boardY + hoop.boardHeight) {
+                    ball.vx *= bounce; ball.x = hoop.boardX - ball.radius; hitObstacle = true; 
+                }
+
+                // 防守者碰撞
+                if (score >= 3) {
+                    let testX = ball.x, testY = ball.y;
+                    if (ball.x < defender.x) testX = defender.x; else if (ball.x > defender.x + defender.width) testX = defender.x + defender.width;
+                    if (ball.y < defender.y) testY = defender.y; else if (ball.y > defender.y + defender.height) testY = defender.y + defender.height;
+
+                    if (Math.sqrt(Math.pow(ball.x - testX, 2) + Math.pow(ball.y - testY, 2)) <= ball.radius) {
+                        if (Math.abs(ball.x - testX) > Math.abs(ball.y - testY)) ball.vx *= bounce * 1.5; else ball.vy *= bounce * 1.5;
+                        hitObstacle = true; shakeTime = 0.2; playSound('block'); // 蓋火鍋震動與音效
+                    }
+                }
+
+                // 得分判定
+                if (!ball.hasScored && ball.vy > 0 && ball.y > currentRimY && ball.y - ball.vy <= currentRimY + 20 && ball.x > currentRimX - 10 && ball.x < currentRimX + hoop.rimWidth + 10) {
+                    ball.hasScored = true;
+                    playSound('swish');
+                    
+                    if (!hitObstacle) {
+                        comboCount++;
+                        let points = 3 * comboCount;
+                        score += points;
+                        createConfetti(ball.x, ball.y);
+                        shakeTime = 0.15; // 完美空心震動
+                        floatTexts.push({x: ball.x, y: ball.y - 30, text: `PERFECT! +${points}`, color: '#f1c40f', alpha: 1, vy: -2});
+                        if(comboCount > 1) floatTexts.push({x: ball.x, y: ball.y - 60, text: `${comboCount}x COMBO!🔥`, color: '#ff4757', alpha: 1.5, vy: -1});
+                    } else {
+                        comboCount = 0; // 砸板斷 Combo
+                        score += 1;
+                        floatTexts.push({x: ball.x, y: ball.y - 30, text: "+1", color: '#fff', alpha: 1, vy: -1.5});
+                    }
+                    
+                    if (score > highScore) { highScore = score; localStorage.setItem('bball_legend_highscore', highScore); }
+                    
+                    if (!ball.isResetting) {
+                        ball.isResetting = true; clearTimeout(resetTimer); resetTimer = setTimeout(resetBall, 800);
+                    }
+                    netVelocity = ball.vx * 1.5; if (Math.abs(netVelocity) < 4) netVelocity = 10; 
+                }
+            }
+        }
+
+        // 繪製皮膚與外觀
+        function drawBallSkin(x, y, radius) {
+            ctx.beginPath();
+            ctx.arc(x, y, radius, 0, Math.PI * 2);
+            
+            if (highScore >= 100) {
+                // 銀河球 (Galaxy)
+                ctx.fillStyle = '#2c3e50'; ctx.fill();
+                ctx.fillStyle = '#fff';
+                for(let i=0; i<5; i++) { ctx.beginPath(); ctx.arc(x + Math.sin(x*i)*10, y + Math.cos(y*i)*10, 1.5, 0, Math.PI*2); ctx.fill(); }
+                ctx.strokeStyle = '#8e44ad';
+            } else if (highScore >= 60) {
+                // 霓虹球 (Neon)
+                ctx.fillStyle = '#111'; ctx.fill(); ctx.strokeStyle = '#00f8ff'; ctx.lineWidth = 3;
+            } else if (highScore >= 30) {
+                // 西瓜球 (Watermelon)
+                ctx.fillStyle = '#2ecc71'; ctx.fill(); ctx.strokeStyle = '#27ae60'; ctx.lineWidth = 3;
+            } else {
+                // 一般橘色球
+                ctx.fillStyle = '#e67e22'; ctx.fill(); ctx.strokeStyle = '#2c3e50'; ctx.lineWidth = 2;
+            }
+            ctx.stroke();
+
+            // 紋路
+            ctx.beginPath();
+            ctx.moveTo(x - radius, y); ctx.lineTo(x + radius, y);
+            ctx.moveTo(x, y - radius); ctx.lineTo(x, y + radius);
+            ctx.stroke();
+        }
+
+        function draw() {
+            ctx.save();
+            // 螢幕震動邏輯
+            if (shakeTime > 0) ctx.translate((Math.random() - 0.5) * 15, (Math.random() - 0.5) * 15);
+
+            let bgColor = '#87ceeb'; 
+            if (score >= 40) bgColor = '#0f0f1b'; // 深宇宙
+            else if (score >= 20) bgColor = '#1a1a2e'; // 夜場
+            else if (score >= 10) bgColor = '#e67e22'; // 黃昏
+
+            ctx.fillStyle = bgColor; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // UI 面板
+            ctx.fillStyle = (bgColor === '#87ceeb') ? '#2c3e50' : '#ecf0f1';
+            ctx.font = 'bold 24px Arial'; ctx.fillText(`得分: ${score}`, 30, 40);
+            ctx.fillStyle = '#f1c40f'; ctx.fillText(`🏆 最高分: ${highScore}`, 30, 75);
+            
+            if (comboCount >= 2) {
+                ctx.fillStyle = '#ff4757'; ctx.font = 'bold 22px Arial'; ctx.fillText(`🔥 ${comboCount}x COMBO!`, 30, 110);
+            }
+
+            ctx.fillStyle = (timeLeft <= 10) ? '#e74c3c' : ((bgColor === '#87ceeb') ? '#2c3e50' : '#ecf0f1');
+            if (isBuzzerBeater) ctx.fillStyle = '#f1c40f';
+            ctx.font = 'bold 30px Arial';
+            ctx.fillText(isBuzzerBeater ? `🚨 壓哨球 🚨` : `⏳ 剩餘: ${Math.ceil(timeLeft)}s`, canvas.width / 2 - 80, 40);
+
+            let windStr = wind > 0 ? `💨 ➡ ${(wind * 100).toFixed(0)}` : (wind < 0 ? `💨 ⬅ ${Math.abs(wind * 100).toFixed(0)}` : `💨 無風`);
+            ctx.fillStyle = (bgColor === '#87ceeb') ? '#34495e' : '#bdc3c7'; ctx.font = 'bold 20px Arial';
+            ctx.fillText(windStr, canvas.width / 2 - 40, 75);
+
+            // 繪製道具
+            powerups.forEach(p => {
+                ctx.beginPath(); ctx.arc(p.x, p.y, p.radius, 0, Math.PI*2);
+                ctx.fillStyle = p.color; ctx.fill();
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+                ctx.fillStyle = '#fff'; ctx.font = 'bold 16px Arial';
+                ctx.fillText(p.type === 'time' ? 'T' : (p.type === 'freeze' ? 'F' : 'M'), p.x - 6, p.y + 5);
+            });
+
+            // 防守者與凍結特效
+            if (score >= 3) {
+                ctx.fillStyle = freezeTimer > 0 ? '#00d2d3' : '#c0392b'; 
+                ctx.fillRect(defender.x, defender.y, defender.width, defender.height);
+                ctx.fillStyle = freezeTimer > 0 ? 'rgba(0, 210, 211, 0.4)' : 'rgba(231, 76, 60, 0.4)';
+                ctx.fillRect(defender.x - 5, defender.y - 5, defender.width + 10, defender.height + 10);
+            }
+
+            // 籃框、籃板、籃網
+            let currentRimX = getRimX(), currentRimY = getRimY();
+            ctx.fillStyle = freezeTimer > 0 ? '#dff9fb' : '#ecf0f1';
+            ctx.fillRect(hoop.boardX, hoop.boardY, hoop.boardWidth, hoop.boardHeight);
+            
+            let topY = currentRimY + hoop.rimHeight, botY = currentRimY + 70;
+            let botLeftX = currentRimX + 15 + netOffset, botRightX = currentRimX + hoop.rimWidth - 15 + netOffset;
+
+            // 磁鐵特效
+            if (magnetTimer > 0) {
+                ctx.beginPath(); ctx.arc(currentRimX + hoop.rimWidth/2, currentRimY, 100, 0, Math.PI*2);
+                ctx.strokeStyle = 'rgba(255, 159, 243, 0.3)'; ctx.lineWidth = 5; ctx.stroke();
+            }
+
+            ctx.beginPath(); ctx.moveTo(currentRimX, topY); ctx.lineTo(botLeftX, botY); ctx.lineTo(botRightX, botY); ctx.lineTo(currentRimX + hoop.rimWidth, topY);
+            for(let i = 1; i < 4; i++) { ctx.moveTo(currentRimX + (hoop.rimWidth / 4) * i, topY); ctx.lineTo(botLeftX + ((botRightX - botLeftX) / 4) * i, botY); }
+            for(let j = 1; j < 3; j++) {
+                let ratio = j / 3, y = topY + (botY - topY) * ratio;
+                ctx.moveTo(currentRimX + 15 * ratio + netOffset * ratio, y); ctx.lineTo(currentRimX + hoop.rimWidth - 15 * ratio + netOffset * ratio, y);
+            }
+            ctx.strokeStyle = (bgColor === '#87ceeb') ? 'rgba(0, 0, 0, 0.4)' : 'rgba(255, 255, 255, 0.7)'; ctx.lineWidth = 2; ctx.stroke();
+
+            ctx.fillStyle = '#e74c3c'; ctx.fillRect(currentRimX, currentRimY, hoop.rimWidth, hoop.rimHeight);
+
+            // 預測線
+            if (isDragging && !gameOver) {
+                ctx.beginPath(); ctx.moveTo(ball.x, ball.y);
+                let predX = ball.x, predY = ball.y, predVx = (dragStartX - currentMouseX) * powerMultiplier, predVy = (dragStartY - currentMouseY) * powerMultiplier;
+                for (let i = 0; i < 30; i++) {
+                    predVx += wind; 
+                    if (magnetTimer > 0 && Math.hypot((currentRimX + hoop.rimWidth/2) - predX, currentRimY - predY) < 200) {
+                        predVx += ((currentRimX + hoop.rimWidth/2) - predX) * 0.03; predVy += (currentRimY - predY) * 0.03;
+                    }
+                    predVy += gravity; predX += predVx; predY += predVy;
+                    ctx.lineTo(predX, predY);
+                }
+                ctx.strokeStyle = 'rgba(46, 204, 113, 0.8)'; ctx.lineWidth = 3; ctx.setLineDash([8, 6]); ctx.stroke(); ctx.setLineDash([]);
+            }
+
+            particles.forEach(p => { ctx.fillStyle = p.color; ctx.globalAlpha = p.life; ctx.fillRect(p.x, p.y, p.size, p.size); }); ctx.globalAlpha = 1.0;
+
+            if (score >= 5 && trail.length > 0) {
+                for (let i = 0; i < trail.length; i++) {
+                    let p = trail[i], ratio = i / trail.length;
+                    ctx.beginPath(); ctx.arc(p.x, p.y, ball.radius * ratio * 1.5, 0, Math.PI * 2);
+                    ctx.fillStyle = `rgba(255, ${Math.floor(ratio * 150)}, 0, ${ratio * 0.6})`; ctx.fill();
+                }
+            }
+
+            if (!ball.isShooting || (ball.isShooting && ball.y < canvas.height + ball.radius)) {
+                drawBallSkin(ball.x, ball.y, ball.radius);
+            }
+
+            floatTexts.forEach(ft => { ctx.fillStyle = ft.color; ctx.globalAlpha = ft.alpha; ctx.font = 'bold 28px Arial'; ctx.fillText(ft.text, ft.x - 30, ft.y); });
+            ctx.globalAlpha = 1.0;
+
+            if (gameOver) {
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.85)'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 50px Arial'; ctx.fillText("遊戲結束！", canvas.width / 2 - 120, canvas.height / 2 - 30);
+                ctx.fillStyle = '#ecf0f1'; ctx.font = '28px Arial'; ctx.fillText(`最終得分: ${score}`, canvas.width / 2 - 80, canvas.height / 2 + 30);
+                ctx.font = '20px Arial'; ctx.fillText("點擊畫面再次挑戰", canvas.width / 2 - 85, canvas.height / 2 + 80);
+            }
+
+            ctx.restore();
+        }
+
+        function gameLoop() { update(); draw(); requestAnimationFrame(gameLoop); }
+        gameLoop();
+    </script>
+</body>
+</html>
